@@ -1,0 +1,539 @@
+"""Drive a real FygoOS in the test VM through its web page, as a user would.
+
+  fygoos.py setup            first start: throwaway administrator, 30-day trial
+  fygoos.py volume           create the storage volume
+  fygoos.py minimum <manifest> <ui config> <new.fpk>
+                             install the app on this older FygoOS, which must
+                             be the os_min_version of the manifest
+  fygoos.py update           update FygoOS to its latest version
+  fygoos.py app <manifest> <ui config> <new.fpk> [previous.fpk]
+                             install, upgrade, open, uninstall and check an app
+
+Reads the password of the VM from ./password. Every screen goes to shots/, the
+README images to shots/readme/.
+"""
+import base64
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+from playwright.sync_api import TimeoutError, sync_playwright
+
+URL = "http://127.0.0.1:5666/"
+password = open("password").read().strip()
+fails = []
+count = 0
+
+
+def ssh(command):
+    """Run a command as root in the VM and return its output."""
+    r = subprocess.run(
+        ["sshpass", "-f", "password", "ssh", "-p", "2222", "-o", "StrictHostKeyChecking=no",
+         "-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=10",
+         "tester@127.0.0.1", f"sudo -S -p '' bash -c {shlex.quote(command)}"],
+        input=password + "\n", capture_output=True, text=True, timeout=300)
+    return r.stdout.strip()
+
+
+def check(name, ok, detail=""):
+    print(f"{'ok  ' if ok else 'FAIL'} {name}" + (f" ({detail})" if detail else ""), flush=True)
+    if not ok:
+        fails.append(name)
+    return ok
+
+
+def shot(page, name):
+    global count
+    count += 1
+    page.screenshot(path=f"shots/{count:03}-{name}.png")
+
+
+def button(page, *names, inside="body"):
+    """The first enabled button with one of these texts, or None. FygoOS gives
+    its buttons other accessible names, so get_by_role does not find them."""
+    for name in names:
+        b = page.locator(inside).last.locator("button:not(.semi-button-loading):visible", has_text=re.compile(rf"^\s*{name}\s*$"))
+        if b.count() and b.last.is_enabled():
+            return name, b.last
+    return None
+
+
+def dialog(page):
+    d = page.locator("[role=dialog]:visible")
+    return " / ".join(d.last.inner_text().split("\n")) if d.count() else ""
+
+
+def sign_in(page):
+    page.goto(URL)
+    page.wait_for_timeout(7000)
+    if page.locator("input[type=password]:visible").count():
+        page.locator("input[type=text], input:not([type])").first.fill("tester")
+        page.locator("input[type=password]").first.fill(password)
+        page.keyboard.press("Enter")
+        page.wait_for_timeout(8000)
+
+
+def desktop(page):
+    """Load the desktop, signed in, with no window and no welcome panel."""
+    sign_in(page)
+    title = page.get_by_text("Welcome to FygoOS")
+    if title.count():
+        # The close button is the last icon on the line of the title.
+        t = title.first.bounding_box()
+        x = page.evaluate("""([x, y]) => Math.max(...[...document.querySelectorAll('*')].map(e => e.getBoundingClientRect())
+            .filter(b => b.width >= 8 && b.width <= 40 && b.x > x && Math.abs(b.y + b.height / 2 - y) < 8)
+            .map(b => b.x + b.width / 2))""", [t["x"] + t["width"], t["y"] + t["height"] / 2])
+        page.mouse.click(x, t["y"] + t["height"] / 2)
+        page.wait_for_timeout(1500)
+        if page.get_by_text("Don't show again").count():
+            page.get_by_text("Don't show again").last.click()
+            button(page, "Confirm")[1].click()
+            page.wait_for_timeout(1500)
+
+
+def open_icon(page, name):
+    page.get_by_text(name, exact=True).first.dblclick(timeout=8000)
+    page.wait_for_timeout(5000)
+
+
+def crop(page, name, size):
+    """Save the window or dialog of about this size for the README, return its box."""
+    boxes = page.evaluate("""([w, h]) => [...document.querySelectorAll('*')].map(e => e.getBoundingClientRect())
+        .filter(b => Math.abs(b.width - w) < 25 && Math.abs(b.height - h) < 25 && b.x >= 0 && b.y >= 0)
+        .map(b => ({x: b.x, y: b.y, width: b.width, height: b.height}))""", size)
+    if boxes:
+        page.screenshot(path=f"shots/readme/{name}.png", clip=boxes[-1])
+        return boxes[-1]
+    print(f"no {name} window of about {size} to save")
+
+
+def setup(page):
+    page.goto(URL)
+    page.wait_for_timeout(5000)
+    page.get_by_text("Start Your NAS Journey").click()
+    page.wait_for_timeout(4000)
+    page.locator("input[name=hostname], input[id=hostname]").first.fill("fygotest")
+    page.locator("input[name=user], input[id=user]").first.fill("tester")
+    for e in page.locator("input[type=password]:visible").all():
+        e.fill(password)
+    # The owner of these repositories accepts the terms for the test VM.
+    page.locator("input[type=checkbox]").first.check(force=True)
+    page.wait_for_timeout(1000)
+    shot(page, "setup")
+    page.get_by_text("Enter FygoOS").click()
+    page.wait_for_timeout(8000)
+    # A new VM has no license: FygoOS starts its 30-day trial (Fygo allows it
+    # for testing these packages).
+    page.get_by_text("Activate Now").click(timeout=30000)
+    page.get_by_text("App Center", exact=True).first.wait_for(timeout=90000)
+    shot(page, "activated")
+
+
+def volume(page):
+    sign_in(page)
+    if not page.get_by_text("Create Volume").count():
+        sys.exit("No Create Volume in the welcome panel")
+    page.get_by_text("Create Volume").first.click()
+    page.wait_for_timeout(5000)
+    page.get_by_role("button", name="Next", exact=True).click()  # ext4
+    page.wait_for_timeout(2000)
+    page.get_by_text("FYGOTEST2").click()
+    page.wait_for_timeout(1500)
+    page.get_by_text("Basic", exact=True).click()
+    page.wait_for_timeout(3000)
+    for _ in range(8):
+        for e in page.locator("input[type=password]:visible").all():
+            e.fill(password)
+            page.wait_for_timeout(1000)
+        b = button(page, "Format", "Confirm", "OK", "Create", "Next")
+        if not b:
+            break
+        print("click", b[0])
+        b[1].click(timeout=5000)
+        page.wait_for_timeout(5000)
+    for _ in range(30):
+        if ssh("mountpoint -q /vol1 && echo yes") == "yes":
+            break
+        time.sleep(5)
+    shot(page, "volume")
+    if ssh("mountpoint -q /vol1 && echo yes") != "yes":
+        sys.exit("The volume was not created")
+
+
+def update(browser, page):
+    version = "dpkg-query -W -f '${Version}' trim"
+    boot = "cat /proc/sys/kernel/random/boot_id"
+    before, old_boot = ssh(version), ssh(boot)
+    desktop(page)
+    open_icon(page, "System Settings")
+    page.get_by_text("Update & Restore", exact=True).locator("visible=true").last.click()
+    page.wait_for_timeout(8000)
+    shot(page, "update")
+    b = button(page, "Update Now")
+    if not b:
+        print(f"FygoOS {before} is up to date")
+        return
+    b[1].click()
+    page.wait_for_timeout(2000)
+    button(page, "Confirm")[1].click()
+    # FygoOS downloads, installs, restarts, then finishes and restarts its web
+    # page: ready once the desktop is there twice in a row without a dialog.
+    # The new version is announced before the restart, with the old App Center
+    # still running: wait for another boot.
+    ready, end = 0, time.time() + 1500
+    while ready < 2 and time.time() < end:
+        time.sleep(20)
+        p = None
+        try:
+            if ssh(version) == before or ssh(boot) in ("", old_boot):
+                continue
+            p = browser.new_page(viewport={"width": 1516, "height": 853}, locale="en-US")
+            desktop(p)
+            text = dialog(p)
+            ok = p.get_by_text("App Center", exact=True).count() and not re.search("Updating|Connection lost", text)
+            ready = ready + 1 if ok else 0
+            shot(p, "updating")
+        except Exception as e:
+            print("not ready:", str(e).split("\n")[0][:120], flush=True)
+            ready = 0
+        finally:
+            if p:
+                p.close()
+    print(f"FygoOS {before} -> {ssh(version)}")
+    if ready < 2:
+        sys.exit("FygoOS did not come back after its update")
+
+
+def install(page, app, fpk, version, form=False):
+    """App Center > Manual Install, answering the dialogs like a user."""
+    desktop(page)
+    open_icon(page, "App Center")
+    page.get_by_text("Manual Install", exact=True).first.click()
+    page.wait_for_timeout(2000)
+    with page.expect_file_chooser(timeout=8000) as chooser:
+        page.get_by_role("button", name="Upload from Computer").last.click()
+    chooser.value.set_files(fpk)
+    last, end = "", time.time() + 600
+    while time.time() < end:
+        page.wait_for_timeout(3000)
+        text = dialog(page)
+        if text[:60] != last:
+            last = text[:60]
+            print("dialog:", text[:250], flush=True)
+            shot(page, "install")
+        if not text:
+            if ssh(f"sed -n 's/^version *= *//p' /var/apps/{app}/manifest 2>/dev/null") == version:
+                return True
+            continue
+        if "failed" in text.lower():
+            return False
+        for e in page.locator("[role=dialog]:visible").last.locator("input[type=password]").all():
+            if not e.input_value():
+                e.fill(password)
+        if form and "External access" in text:
+            page.wait_for_timeout(1000)
+            on = page.locator("#wizard_port_access")
+            check("External access is shown off", on.count() and not on.is_checked())
+            crop(page, "install", [650, 567])
+            form = False
+        b = button(page, "Agree", "Continue installation", "Update", "Upgrade", "Next", "Continue", "Confirm", "OK",
+                   "Finish", "Done", "Install", inside="[role=dialog]:visible")
+        if b:
+            try:
+                b[1].click(timeout=5000)
+            except TimeoutError:  # the dialog closed or changed meanwhile
+                pass
+    return False
+
+
+def answers(app, previous=False):
+    """The app runs and its port answers (a 5xx means it is still starting)."""
+    status, code, end = "", "", time.time() + 180
+    while time.time() < end:
+        status = ssh(f"appcenter-cli status {app}")
+        port = ssh(f"sed -n 's/^port=//p' /var/apps/{app}/var/settings 2>/dev/null")
+        code = ssh(f"curl -sL -m 5 -o /dev/null -w '%{{http_code}}' http://127.0.0.1:{port}/") if port else "no port"
+        if status == "running" and (code == "no port" or re.fullmatch("[234]..", code)):
+            break
+        time.sleep(5)
+    if previous:
+        # Already published: the new version may be the one that repairs it.
+        print(f"note the previous version is {status}, its port answers {code}", flush=True)
+        return
+    check("running", status == "running", status)
+    check("port answers", code == "no port" or bool(re.fullmatch("[234]..", code)), code)
+    if status != "running":
+        logs(app)
+
+
+def logs(app):
+    """What a failed start left behind."""
+    print(ssh(f"ps -eo pid,etime,stat,wchan:20,args | grep -v ' \\[' | grep -E '{app}|cmd/' | grep -v grep | cut -c1-250; df -h / /vol1; free -m; "
+              f"tail -n 40 /var/apps/{app}/var/*.log /var/apps/{app}/var/*.out; "
+              "tail -n 15 /var/log/trim_app_center/error.log /var/log/trim_app_center/info.log | cut -c1-400"))
+
+
+def window(page, title, prefix):
+    """The desktop icon opens the app in a FygoOS window. Returns its frame."""
+    desktop(page)
+    open_icon(page, title)
+    ok, frame = False, None
+    for _ in range(20):
+        frame = next((f for f in page.frames if prefix in f.url), None)
+        ok = frame is not None and frame.evaluate("document.body && document.body.querySelectorAll('*').length > 5")
+        if ok:
+            break
+        page.wait_for_timeout(3000)
+    page.wait_for_timeout(5000)
+    shot(page, "window")
+    status = page.request.get(URL.rstrip("/") + prefix + "/", headers={"Referer": URL}).status
+    check("opens in a FygoOS window", ok and status < 400, f"HTTP {status}")
+    return frame
+
+
+def arr_login(app, api):
+    """Radarr, Sonarr and Prowlarr ask for a login first: set it with their API."""
+    port = ssh(f"sed -n 's/^port=//p' /var/apps/{app}/var/settings")
+    key = ssh(f"cat $(find /vol1 -maxdepth 4 -path '*/{share_name()}/config.xml' | head -n 1) | sed -n 's:.*<ApiKey>\\(.*\\)</ApiKey>.*:\\1:p'")
+    url = f"http://127.0.0.1:{port}/app/{app}/api/{api}/config/host"
+    host = json.loads(ssh(f"curl -s -m 10 -H 'X-Api-Key: {key}' {url}"))
+    host.update(authenticationMethod="forms", authenticationRequired="enabled",
+                username="tester", password=password, passwordConfirmation=password)
+    code = ssh(f"curl -s -m 10 -o /dev/null -w '%{{http_code}}' -X PUT -H 'X-Api-Key: {key}' "
+               f"-H 'Content-Type: application/json' --data-raw {shlex.quote(json.dumps(host))} {url}/{host['id']}")
+    print("login set:", code)
+    ssh(f"appcenter-cli stop {app}; sleep 3; appcenter-cli start {app}")
+    answers(app)
+
+
+def fill_forms(page, prefix):
+    """Create the first account of an app, or sign in, until no form is left."""
+    for step in range(12):
+        page.wait_for_timeout(4000)
+        frame = next((f for f in page.frames if prefix in f.url), None)
+        login = frame.locator("input[type=password]:visible").count()  # else a search box
+        for e in frame.locator("input[type=text]:visible, input:not([type]):visible, input[name=username]:visible").all():
+            if login and not e.input_value():
+                e.fill("tester")
+        for e in frame.locator("input[type=password]:visible").all():
+            e.fill(password)
+        page.wait_for_timeout(1000)
+        for name in ("Create account", "Sign up", "Log ?in", "Sign ?in", "Skip for now", "Skip", "Continue.*", "Get started", "Next", "Complete.*", "Finish.*", "Go to .*", "Done"):
+            b = frame.locator("button:visible, a[role=button]:visible, input[type=submit]:visible").filter(
+                has_text=re.compile(rf"^\s*{name}\s*$", re.I))
+            if b.count() and b.first.is_enabled():
+                print("form: click", b.first.inner_text().strip())
+                b.first.click(timeout=5000)
+                break
+        else:
+            if frame.locator("input[type=password]:visible").count():
+                frame.locator("input[type=password]:visible").last.press("Enter")
+                print("form: press Enter")
+                continue
+            return
+        shot(page, "form")
+
+
+def collage(page, window):
+    """hero: the app window on the desktop of a new FygoOS (background)."""
+    image = lambda name: "data:image/png;base64," + base64.b64encode(open(f"shots/readme/{name}.png", "rb").read()).decode()
+    p = page.context.browser.new_page(viewport={"width": 1516, "height": 853})
+    p.set_content(f"""<body style="margin:0;background:url({image("background")}) 0 0/1516px 853px">
+        <img src="{image(window)}" style="position:absolute;left:366px;top:106px;width:1100px;border-radius:10px;
+        box-shadow:0 18px 50px rgba(0,0,0,.45)"></body>""")
+    p.wait_for_timeout(1500)
+    p.screenshot(path="shots/readme/hero.png")
+    p.close()
+
+
+def app_images(page, app, title, prefix):
+    """The app itself, past its first login: window and hero."""
+    arr = {"radarr": "v3", "sonarr": "v3", "prowlarr": "v1"}
+    if app in arr:
+        arr_login(app, arr[app])
+    window(page, title, prefix)
+    if app in (*arr, "qui", "cleanuparr"):
+        fill_forms(page, prefix)
+        page.wait_for_timeout(5000)
+    page.mouse.move(5, 5)
+    box = crop(page, "window", [1100, 640])
+    if app == "openspeedtest" and box:
+        crop(page, "window-idle", [1100, 640])
+        page.mouse.click(box["x"] + 301, box["y"] + 582)  # Start
+        page.wait_for_timeout(50000)
+        page.mouse.move(5, 5)
+        crop(page, "window-results", [1100, 640])
+    collage(page, "window-results" if app == "openspeedtest" else "window")
+
+
+def external_access(page, app, title):
+    """Turn External access on in the app settings of FygoOS."""
+    app_settings(page, title, "Settings")
+    page.get_by_text("Edit", exact=True).locator("visible=true").last.click()
+    page.wait_for_timeout(3000)
+    on = page.locator("#wizard_port_access")
+    check("settings show External access off", not on.is_checked())
+    page.locator(".semi-switch:visible", has=on).click()
+    button(page, "Save and Restart", "Save")[1].click()
+    page.wait_for_timeout(15000)
+    check("External access turned on", "port_access=true" in ssh(f"cat /var/apps/{app}/var/settings"))
+    answers(app)
+
+
+def app_settings(page, title, tab=None):
+    desktop(page)
+    open_icon(page, "System Settings")
+    page.get_by_text("Apps", exact=True).first.click()
+    page.wait_for_timeout(4000)
+    page.get_by_text(title, exact=True).locator("visible=true").last.click()
+    page.wait_for_timeout(4000)
+    if tab:
+        page.locator("[role=dialog]:visible").last.get_by_text(tab, exact=True).locator("visible=true").last.click()
+        page.wait_for_timeout(3000)
+
+
+def app_page(page, title):
+    """App Center > Installed > the app."""
+    desktop(page)
+    open_icon(page, "App Center")
+    page.get_by_text("Installed", exact=True).first.click()
+    page.wait_for_timeout(3000)
+    page.get_by_text(title, exact=True).locator("visible=true").last.click()
+    page.wait_for_timeout(4000)
+
+
+def images(page, title):
+    app_page(page, title)
+    crop(page, "app-center", [1100, 640])
+    app_settings(page, title)
+    crop(page, "settings-general", [1100, 640])
+    if os.path.exists("package/wizard/config"):
+        app_settings(page, title, "Settings")
+        crop(page, "settings", [1100, 640])
+
+
+def read_app(manifest, ui):
+    m = dict(line.split("=", 1) for line in open(manifest, encoding="utf-8").read().splitlines() if "=" in line)
+    entry = next(iter(json.load(open(ui, encoding="utf-8"))[".url"].values()))
+    return m["appname"].strip(), m["display_name"].strip(), m["version"].strip(), entry, m.get("os_min_version", "").strip()
+
+
+def uninstall(page, app, title):
+    """App Center > the app > arrow next to Open > Uninstall, keeping the data."""
+    app_page(page, title)
+    box = button(page, "Open")[1].bounding_box()
+    page.mouse.click(box["x"] + box["width"] + 14, box["y"] + box["height"] / 2)
+    page.wait_for_timeout(1500)
+    shot(page, "uninstall")
+    page.get_by_text("Uninstall", exact=True).locator("visible=true").last.click()
+    status, last, end = "", "", time.time() + 180
+    while time.time() < end:
+        page.wait_for_timeout(3000)
+        text = dialog(page)
+        if text[:60] != last:
+            last = text[:60]
+            print("dialog:", text[:250], flush=True)
+            shot(page, "uninstall")
+        b = text and button(page, "Uninstall", "Next", "Continue", "Confirm", "OK", "Finish", "Done", inside="[role=dialog]:visible")
+        if b:
+            try:
+                b[1].click(timeout=5000)
+            except TimeoutError:  # the dialog closed or changed meanwhile
+                pass
+        status = ssh(f"appcenter-cli status {app}")
+        if status == "noinstall":
+            break
+    check("uninstall", status == "noinstall", status)
+
+
+def minimum(page, manifest, ui, new):
+    app, title, version, entry, os_min = read_app(manifest, ui)
+    here = ssh("dpkg-query -W -f '${Version}' trim")
+    print(f"##### FygoOS {here}")
+    check("this is the os_min_version of the manifest", here == os_min, os_min)
+    if check(f"install {version}", install(page, app, new, version)):
+        answers(app)
+        window(page, entry["title"], entry["gatewayPrefix"])
+        uninstall(page, app, title)
+    if fails:
+        sys.exit(f"{len(fails)} check(s) failed: " + ", ".join(fails))
+
+
+def test_app(page, manifest, ui, new, previous=None):
+    app, title, version, entry, _ = read_app(manifest, ui)
+    share = f"$(find /vol1 -maxdepth 3 -type d -name {shlex.quote(share_name())} 2>/dev/null | head -n 1)" if share_name() else ""
+
+    desktop(page)
+    page.mouse.move(700, 600)
+    page.wait_for_timeout(1000)
+    # The bar about FygoOS updates is not part of the desktop.
+    page.evaluate("""() => { for (const e of document.querySelectorAll('div')) {
+        const r = e.getBoundingClientRect();
+        if (r.height > 10 && r.height < 90 && r.width < 800 && /updates available/.test(e.textContent)) { e.style.visibility = 'hidden'; e.querySelectorAll('*').forEach(x => x.style.visibility = 'hidden'); }
+    } }""")
+    page.screenshot(path="shots/readme/background.png")  # before any app: the desktop as it comes
+
+    if previous:
+        old = previous.rsplit("/", 1)[-1].removesuffix(".fpk")
+        print(f"##### upgrade from {old} to {version}")
+        old_version = old.removesuffix("-PREVIEW")
+        if check(f"install {old}", install(page, app, previous, old_version)):
+            answers(app, previous=True)
+            settings = ssh(f"cat /var/apps/{app}/var/settings")
+            if share:
+                ssh(f'd="{share}"; [ -n "$d" ] && echo keep > "$d/fygoos-test"')
+            if check(f"upgrade to {version}", install(page, app, new, version)):
+                answers(app)
+                check("settings kept", ssh(f"cat /var/apps/{app}/var/settings") == settings)
+                if share:
+                    check("data kept", ssh(f'cat "{share}/fygoos-test"') == "keep")
+            uninstall(page, app, title)
+
+    print(f"##### new install of {version}")
+    if check(f"install {version}", install(page, app, new, version, form=True)):
+        answers(app)
+        window(page, entry["title"], entry["gatewayPrefix"])
+        try:
+            images(page, title)
+            app_images(page, app, entry["title"], entry["gatewayPrefix"])
+        except Exception as e:
+            shot(page, "images-error")
+            print("README images:", str(e)[:600])
+        wanted = set(re.findall(r"docs/screenshots/([a-z-]*[a-z])(?:-\d[^\"/]*)?\.png", open("README.md", encoding="utf-8").read()))
+        missing = sorted(w for w in wanted | {"background"} if not os.path.exists(f"shots/readme/{w}.png"))
+        check("every image of the README", not missing, " ".join(missing) or f"{len(wanted)} images")
+        if os.path.exists("package/wizard/config"):
+            external_access(page, app, title)
+    print(ssh("appcenter-cli list"))
+    if fails:
+        print(ssh("grep level=error /var/log/trim_app_center/error.log | tail -n 5 | cut -c1-300"))
+        print(ssh(f"tail -n 30 /var/apps/{app}/var/*.log /var/apps/{app}/var/*.out"))
+        sys.exit(f"{len(fails)} check(s) failed: " + ", ".join(fails))
+    print("All checks passed.")
+
+
+def share_name():
+    shares = json.load(open("package/config/resource", encoding="utf-8")).get("data-share", {}).get("shares", [])
+    return shares[0]["name"] if shares else ""
+
+
+with sync_playwright() as p:
+    os.makedirs("shots/readme", exist_ok=True)
+    count = int(time.time()) % 100000 if len(os.listdir("shots")) > 1 else 0
+    browser = p.chromium.launch(channel="chrome")
+    page = browser.new_page(viewport={"width": 1516, "height": 853}, locale="en-US")
+    try:
+        if sys.argv[1] == "update":
+            update(browser, page)
+        elif sys.argv[1] in ("app", "minimum"):
+            {"app": test_app, "minimum": minimum}[sys.argv[1]](page, *sys.argv[2:])
+        else:
+            {"setup": setup, "volume": volume}[sys.argv[1]](page)
+    except Exception:
+        shot(page, "error")
+        print(page.evaluate("document.body.innerText")[-1500:])
+        raise
+    browser.close()

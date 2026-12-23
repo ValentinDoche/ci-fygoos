@@ -1,0 +1,141 @@
+name: Test on FygoOS
+
+# Install, upgrade and open a package on a real, up-to-date FygoOS in a
+# throwaway x86-64 VM. Called by the release workflow of every package:
+#   uses: ValentinDoche/ci-fygoos/.github/workflows/fygoos-test.yml@main
+# The caller uploads its .fpk as the artifact "packages". The VM is built from
+# the official installer each time and disappears with the runner.
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  # From https://www.fygonas.com, x86-64. The VM then updates itself.
+  ISO_URL: https://download.liveupdate.fygonas.com/x86_64/trim/fygoos_PE_x86_1.2.1010_3064.iso
+  ISO_MD5: 58d0ecb1d1671776c98b45831fa653e8
+
+jobs:
+  fygoos:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # the release notes link to commits
+
+      - name: Get the VM scripts
+        uses: actions/checkout@v4
+        with:
+          repository: ValentinDoche/ci-fygoos
+          ref: ${{ github.repository == 'ValentinDoche/ci-fygoos' && github.sha || 'main' }}
+          path: .fygoos
+
+      - name: Release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          previous="$(gh release list --exclude-drafts --exclude-pre-releases --json tagName --jq '.[].tagName' | grep -vxF "v$(sed -n 's/^version=//p' package/manifest)" | head -n 1 || true)"
+          python3 .fygoos/tests/vm/release_notes.py "$previous" > release-notes.md
+          cat release-notes.md
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-notes
+          path: release-notes.md
+          retention-days: 7
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: packages
+          path: dist
+
+      - name: Tools
+        run: |
+          sudo chmod 666 /dev/kvm
+          # A slow mirror can hang for a long time: give up and try again.
+          for _ in 1 2 3; do
+            sudo timeout -k 10 60 apt-get update -qq || true
+            sudo timeout -k 10 150 apt-get install -y -qq qemu-system-x86 qemu-utils ovmf imagemagick sshpass > /dev/null && ok=1 && break
+            sudo dpkg --configure -a || true
+          done
+          [ "${ok:-}" = 1 ]
+          python3 -m venv venv && venv/bin/pip install -q playwright
+
+      - name: Previous release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="$(sed -n 's/^version=//p' package/manifest)"
+          tag="$(gh release list --exclude-drafts --json tagName --jq '.[].tagName' | grep -vxF -e "v$version" -e "v$version-PREVIEW" | head -n 1 || true)"
+          mkdir -p previous
+          if [ -n "$tag" ]; then
+            gh release download "$tag" -p '*.fpk' -O "previous/${tag#v}.fpk"
+          fi
+          ls -l dist previous
+
+      - name: Install FygoOS
+        run: |
+          curl -fsSL --retry 3 --retry-all-errors "$ISO_URL" -o fygoos.iso
+          echo "$ISO_MD5  fygoos.iso" | md5sum -c -
+          mkdir -p shots
+          qemu-img create -q -f qcow2 disk.qcow2 64G
+          cp /usr/share/OVMF/OVMF_VARS_4M.fd vars.fd
+          .fygoos/tests/vm/start.sh -cdrom fygoos.iso &
+          sleep 40
+          q() { python3 .fygoos/tests/vm/qmp.py qmp.sock "$@"; }
+          # Next, disk, confirm (positions on the installer's 1280x800 screen).
+          q click:853,586 sleep:4 shot:01 click:853,586 sleep:3 click:853,586 sleep:3 shot:02 click:708,446
+          # About 12 GB in 90 s, then only small writes: done after 75 s of them.
+          last=0 same=0
+          for _ in $(seq 1 60); do
+            sleep 15
+            size="$(du -m disk.qcow2 | cut -f1)"
+            if [ "$size" -gt 9000 ] && [ "$((size - last))" -lt 200 ]; then same=$((same + 1)); else same=0; fi
+            [ "$same" -ge 5 ] && break
+            last="$size"
+          done
+          q shot:03 quit
+          wait || true
+          rm fygoos.iso
+          qemu-img create -q -f qcow2 data.qcow2 40G
+          echo "Installed after $SECONDS s, $size MB"
+          [ "$size" -gt 9000 ]
+
+      - name: First start
+        run: |
+          .fygoos/tests/vm/start.sh &
+          SECONDS=0
+          until [ "$(curl -s -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:5666/)" = 200 ]; do
+            [ "$SECONDS" -lt 240 ] || { echo "No web page"; exit 1; }
+            sleep 2
+          done
+          echo "Web page after $SECONDS s"
+          (umask 077; echo "Aa1-$(openssl rand -hex 10)" > password)
+          echo "::add-mask::$(cat password)"
+          sleep 10
+          venv/bin/python -u .fygoos/tests/vm/fygoos.py setup
+          # SSH is off by default: turn it on from the console of the VM.
+          python3 .fygoos/tests/vm/qmp.py qmp.sock key:ret sleep:1 type:tester key:ret sleep:2 typefile:password key:ret sleep:4 \
+            "type:sudo systemctl enable --now ssh" key:ret sleep:2 typefile:password key:ret sleep:4 shot:04
+          venv/bin/python -u .fygoos/tests/vm/fygoos.py volume
+
+      # The installer's FygoOS is the oldest one supported (os_min_version).
+      - name: Test the package on the oldest FygoOS
+        run: venv/bin/python -u .fygoos/tests/vm/fygoos.py minimum package/manifest package/app/ui/config dist/*.fpk
+
+      - name: Update FygoOS
+        run: venv/bin/python -u .fygoos/tests/vm/fygoos.py update
+
+      - name: Test the package
+        run: venv/bin/python -u .fygoos/tests/vm/fygoos.py app package/manifest package/app/ui/config dist/*.fpk previous/*.fpk
+        shell: bash -O nullglob -e {0}
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fygoos-screens
+          path: shots
+          retention-days: 7
+          if-no-files-found: ignore

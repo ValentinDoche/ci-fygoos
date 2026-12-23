@@ -1,0 +1,24 @@
+# ci-fygoos
+
+Shared CI for the `-fygoos` packages (FygoOS / fnOS). Repo https://github.com/ValentinDoche/ci-fygoos, branch `main`. No package, no release: the package repos in `../` call the workflows here at `@main` (appvpn-fygoos pins a commit).
+
+## Contents
+
+- `.github/workflows/fygoos-test.yml`: reusable (`workflow_call`), installs, upgrades and opens a package on a real FygoOS in a throwaway VM. Called by the `test-fygoos` job of every package's `release.yml`. Checks out this repo into `.fygoos/` to get its scripts.
+- `.github/workflows/gateway-update.yml`: reusable, bumps gateway-fygoos in the caller's `src/go.mod`, releases a security version. Called by the `gateway` job of every package's `check-upstream.yml`.
+- `tests/vm/`: `start.sh`, `qmp.py`, `fygoos.py`, `release_notes.py`, `readme_images.py`. The paths are used by the package repos (`.fygoos/tests/vm/readme_images.py` in the `screenshots` job of their `release.yml`): do not rename them without changing every caller.
+
+## Conventions
+
+- English everywhere (code, commits, README). One commit per feature. No Co-Authored-By or other attribution line.
+- LF line endings (`.gitattributes`). On Windows, Python writes with `newline='\n'`, `encoding='utf-8'`.
+- Push only when asked. A push to `main` is live at once for every package calling `@main`: its next release or update check runs the new version. There is no test here; the proof of a change is a package's CI run.
+- Never push a tag here or in a package repo. Package releases go only through each package's CI.
+- Issues written by Claude in a package repo go through that repo's `.github/workflows/issue.yml`, never `gh issue create` with the owner's account.
+- The workflows take no inputs and no secrets; they work on the caller's checkout with the caller's `github.token`. Keep anything specific to one app out of them, or behind the manifest's `appname`.
+
+## Scope
+
+- This repo only. A session working here handles this repo and nothing else: the other repos in `../` are read for context, never changed from here.
+- Issues of the other repos are not handled here. A need found for another repo may be opened as an issue in that repo; its discussion, implementation and release belong to that repo.
+- Cause outside this repo: when a bug or a vulnerability has its cause outside this repo (a package, the gateway, FygoOS, GitHub Actions), explain it to the owner and wait for the answer before starting a workaround here. Analysis may start at once, implementation may not. Give: where the cause is, what is proven and what is not, and the options (work around it here, report it upstream, change the configuration, do nothing).
