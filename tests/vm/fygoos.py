@@ -291,7 +291,8 @@ def window(page, title, prefix):
         page.wait_for_timeout(3000)
     page.wait_for_timeout(5000)
     shot(page, "window")
-    status = page.request.get(URL.rstrip("/") + prefix + "/", headers={"Referer": URL}).status
+    # Accept as a browser does: cross-seed answers 404 to a page without it.
+    status = page.request.get(URL.rstrip("/") + prefix + "/", headers={"Referer": URL, "Accept": "text/html"}).status
     check("opens in a FygoOS window", ok and status < 400, f"HTTP {status}")
     return frame
 
