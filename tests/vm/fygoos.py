@@ -416,6 +416,42 @@ def collage(page, window):
     p.close()
 
 
+def taller(page, prefix, box):
+    """If the app's page overflows its frame, drag the bottom edge of its window
+    down, as far as the hero allows. Returns the new size, None if unchanged."""
+    frame = next((f for f in page.frames if prefix in f.url), None)
+    over = frame.evaluate("""() => { const e = document.scrollingElement || document.documentElement;
+        return e.scrollHeight - e.clientHeight; }""") if frame else 0
+    x, bottom = box["x"] + box["width"] / 2, box["y"] + box["height"]
+    grow = min(over, 90, page.viewport_size["height"] - 10 - bottom)
+    if grow < 1:
+        return None
+    # Only press where the pointer shows a resize edge, never in the app.
+    for dy in (0, 1, -1, 2, -2, 3, -3, 4, -4, 5, -5):
+        page.mouse.move(x, bottom + dy)
+        page.wait_for_timeout(100)
+        cursor = page.evaluate("([x, y]) => { const e = document.elementFromPoint(x, y); return e ? getComputedStyle(e).cursor : ''; }",
+                               [x, bottom + dy])
+        if cursor in ("ns-resize", "s-resize", "row-resize"):
+            break
+    else:
+        print("note the page overflows, but the window has no bottom edge to drag")
+        return None
+    page.mouse.down()
+    try:
+        page.mouse.move(x, bottom + dy + grow, steps=15)
+    finally:
+        page.mouse.up()
+    page.mouse.move(5, 5)
+    page.wait_for_timeout(2000)
+    sizes = page.evaluate("""([o, grow]) => [...document.querySelectorAll('*')].map(e => e.getBoundingClientRect())
+        .filter(b => Math.abs(b.x - o.x) < 3 && Math.abs(b.y - o.y) < 3 && Math.abs(b.width - o.width) < 3
+            && b.height > o.height && b.height < o.height + grow + 10)
+        .map(b => [b.width, b.height])""", [box, grow])
+    print(f"note the page overflows by {over} px, window made taller: {sizes[-1] if sizes else 'no'}")
+    return sizes[-1] if sizes else None
+
+
 def app_images(page, app, title, prefix):
     """The app itself, past its first login: window and hero."""
     arr = {"radarr": "v3", "sonarr": "v3", "prowlarr": "v1"}
@@ -433,6 +469,14 @@ def app_images(page, app, title, prefix):
         page.wait_for_timeout(50000)
         page.mouse.move(5, 5)
         crop(page, "window-results", [1100, 640])
+    elif box:
+        # The image above stays if anything goes wrong here.
+        try:
+            size = taller(page, prefix, box)
+            if size:
+                crop(page, "window", size)
+        except Exception as e:
+            print("note window not made taller:", str(e)[:200])
     collage(page, "window-results" if app == "openspeedtest" else "window")
 
 
