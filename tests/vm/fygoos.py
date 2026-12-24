@@ -377,7 +377,7 @@ def arr_login(app, api):
     answers(app)
 
 
-def fill_forms(page, prefix):
+def fill_forms(page, app, prefix):
     """Create the first account of an app, or sign in, until no form is left."""
     for step in range(12):
         page.wait_for_timeout(4000)
@@ -403,6 +403,8 @@ def fill_forms(page, prefix):
                 continue
             return
         shot(page, "form")
+    else:
+        print(f"::warning::A form of {app} is still shown after 12 steps. The README images show what the window showed.")
 
 
 def collage(page, window):
@@ -459,8 +461,15 @@ def app_images(page, app, title, prefix):
     if app in arr:
         arr_login(app, arr[app])
     window(page, title, prefix)
-    if app in (*arr, "qui", "cleanuparr"):
-        fill_forms(page, prefix)
+    if app in (*arr, "qui", "cleanuparr", "cross-seed"):
+        # Without its form filled, the images show what the window shows: cross-seed
+        # disables its first form 5 minutes after its start.
+        try:
+            fill_forms(page, app, prefix)
+        except Exception as e:
+            error = str(e).split("\n")[0][:200].rstrip(".")
+            print(f"::warning::The first form of {app} could not be filled: {error}. The README images show what the window showed.")
+            shot(page, "form-error")
         page.wait_for_timeout(5000)
     page.mouse.move(5, 5)
     box = crop(page, "window", [1100, 640])
