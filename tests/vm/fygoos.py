@@ -7,7 +7,8 @@
                              be the os_min_version of the manifest
   fygoos.py update           update FygoOS to its latest version
   fygoos.py app <manifest> <ui config> <new.fpk> [previous.fpk]
-                             install, upgrade, open, uninstall and check an app
+                             install, upgrade, open, uninstall and check an app,
+                             then uninstall it with its data deleted
 
 Reads the password of the VM from ./password. Every screen goes to shots/, the
 README images to shots/readme/.
@@ -297,7 +298,7 @@ def window(page, title, prefix):
 def arr_login(app, api):
     """Radarr, Sonarr and Prowlarr ask for a login first: set it with their API."""
     port = ssh(f"sed -n 's/^port=//p' /var/apps/{app}/var/settings")
-    key = ssh(f"cat $(find /vol1 -maxdepth 4 -path '*/{share_name()}/config.xml' | head -n 1) | sed -n 's:.*<ApiKey>\\(.*\\)</ApiKey>.*:\\1:p'")
+    key = ssh(f"sed -n 's:.*<ApiKey>\\(.*\\)</ApiKey>.*:\\1:p' {shlex.quote(share_path(app) + '/config.xml')}")
     url = f"http://127.0.0.1:{port}/app/{app}/api/{api}/config/host"
     host = json.loads(ssh(f"curl -s -m 10 -H 'X-Api-Key: {key}' {url}"))
     host.update(authenticationMethod="forms", authenticationRequired="enabled",
@@ -421,8 +422,44 @@ def read_app(manifest, ui):
     return m["appname"].strip(), m["display_name"].strip(), m["version"].strip(), entry, m.get("os_min_version", "").strip()
 
 
-def uninstall(page, app, title):
-    """App Center > the app > arrow next to Open > Uninstall, keeping the data."""
+def delete_option():
+    """The option of the uninstall form that deletes the data: its label, its
+    position and the number of options. None if the form has no such field."""
+    for step in json.load(open("package/wizard/uninstall", encoding="utf-8")):
+        for item in step.get("items", []):
+            if item.get("field") == "wizard_delete_data":
+                values = [str(o["value"]).lower() for o in item["options"]]
+                if "true" in values:
+                    i = values.index("true")
+                    return item["options"][i]["label"], i, len(values)
+    return None
+
+
+def choose(page, label, position, total):
+    """Click an option of the dialog. Returns "yes" once it is selected,
+    "unknown" if the dialog does not tell, "" if it is not (or not there yet)."""
+    form = page.locator("[role=dialog]:visible").last
+    try:
+        if not form.get_by_text(label, exact=True).count():
+            return ""
+        form.get_by_text(label, exact=True).last.click(timeout=5000)
+        page.wait_for_timeout(1000)
+        return form.evaluate("""(form, [position, total]) => {
+            let radios = form.querySelectorAll('input[type=radio]');
+            if (!radios.length) radios = form.querySelectorAll('[role=radio]');
+            if (radios.length !== total) return 'unknown';
+            const r = radios[position];
+            return r.checked || r.getAttribute('aria-checked') === 'true' ? 'yes' : '';
+        }""", [position, total], timeout=5000)
+    except TimeoutError:  # the dialog closed or changed meanwhile
+        return ""
+
+
+def uninstall(page, app, title, delete=False):
+    """App Center > the app > arrow next to Open > Uninstall, keeping the data
+    unless delete is set. Returns the status of the app, and whether the
+    option that deletes the data was selected: "yes", "no" or "unknown"."""
+    option, chosen = delete_option() if delete else None, ""
     app_page(page, title)
     box = button(page, "Open")[1].bounding_box()
     page.mouse.click(box["x"] + box["width"] + 14, box["y"] + box["height"] / 2)
@@ -437,7 +474,14 @@ def uninstall(page, app, title):
             last = text[:60]
             print("dialog:", text[:250], flush=True)
             shot(page, "uninstall")
+        if option and text and not chosen:
+            chosen = choose(page, *option)
+            if chosen:
+                print(f"uninstall form: click {option[0]} (selected: {chosen})")
+                shot(page, "uninstall")
         b = text and button(page, "Uninstall", "Next", "Continue", "Confirm", "OK", "Finish", "Done", inside="[role=dialog]:visible")
+        if b and b[0] == "Uninstall" and option and not chosen and time.time() < end - 120:
+            continue  # the form just opened: select the option first
         if b:
             try:
                 b[1].click(timeout=5000)
@@ -446,7 +490,66 @@ def uninstall(page, app, title):
         status = ssh(f"appcenter-cli status {app}")
         if status == "noinstall":
             break
-    check("uninstall", status == "noinstall", status)
+    if not delete:
+        check("uninstall", status == "noinstall", status)
+    return status, chosen or "no"
+
+
+def files_in(folder):
+    """How many files and links a folder holds, without the marker of the test.
+    "gone" without the folder, "" if it cannot be read: ssh() hides errors."""
+    d = shlex.quote(folder)
+    return ssh(f"mountpoint -q /vol1 || exit; [ -e {d} ] || {{ echo gone; exit; }}; cd {d} || exit; "
+               "n=$(find . ! -type d ! -path ./fygoos-test -printf .) && echo ${#n}")
+
+
+def delete_data(page, app, title):
+    """Uninstall with the data deleted: no file of the app should be left in its
+    share, and nothing else touched. The share itself may stay or go, and a file
+    added by the user too: this depends on the package."""
+    # Notes only: they become checks once every package has had a clean run.
+    note = "note uninstall with data deleted:"
+    data = ssh(f'd="$(readlink -f /var/apps/{app}/var)"; [ -d "$d" ] && echo "$d"')
+    share = share_path(app)
+    d, other = shlex.quote(share), shlex.quote(os.path.dirname(share) + "/fygoos-test-other")
+    if share:
+        files = files_in(share)
+        if app == "speedtest" and files == "0":
+            # It writes its first file with the first test or saved setting.
+            print(note, "the share holds no file of the app, their deletion is not tested")
+        elif not files.isdigit() or files == "0":
+            print(note, f"not done, files of the app in the share before it: {files or 'not read'}")
+            return
+        if ssh(f"mkdir -p {other} && echo keep > {other}/keep && echo keep > {d}/fygoos-test && echo yes") != "yes":
+            print(note, "not done, the test files cannot be written")
+            return
+    elif share_name():
+        print(note, "not done, the share is not found")
+        return
+
+    status, chosen = uninstall(page, app, title, delete=True)
+    print(note, f"option selected: {chosen}, status of the app: {status or 'not read'}")
+    if status != "noinstall":
+        return
+    # The app can be gone from the list before its uninstall script has ended.
+    folders = {name: path for name, path in (("share", share), ("var folder", data)) if path}
+    end = time.time() + 30
+    while True:
+        left = {name: files_in(path) for name, path in folders.items()}
+        if all(n in ("0", "gone") for n in left.values()) or time.time() > end:
+            break
+        time.sleep(3)
+    result = [f"{name}: " + {"": "not read", "gone": "gone"}.get(n, f"{n} file(s) left") for name, n in left.items()]
+    if not data:
+        result.append("var folder: not found before")
+    if share:
+        result.append("control file next to the share: " + (
+            ssh(f'[ "$(cat {other}/keep)" = keep ] && echo untouched || echo CHANGED OR DELETED') or "not read"))
+        result.append("file added to the share: " + (ssh(f"[ -e {d}/fygoos-test ] && echo kept || echo deleted") or "not read"))
+    print(note, ", ".join(result))
+    for name, n in left.items():
+        if n not in ("", "0", "gone"):
+            print(f"left in the {name}:", ssh(f"cd {shlex.quote(folders[name])} && find . ! -type d ! -path ./fygoos-test | head -n 20"))
 
 
 def minimum(page, manifest, ui, new):
@@ -464,7 +567,6 @@ def minimum(page, manifest, ui, new):
 
 def test_app(page, manifest, ui, new, previous=None):
     app, title, version, entry, _ = read_app(manifest, ui)
-    share = f"$(find /vol1 -maxdepth 3 -type d -name {shlex.quote(share_name())} 2>/dev/null | head -n 1)" if share_name() else ""
 
     desktop(page)
     page.mouse.move(700, 600)
@@ -483,14 +585,21 @@ def test_app(page, manifest, ui, new, previous=None):
         if check(f"install {old}", install(page, app, previous, old_version)):
             answers(app, previous=True)
             settings = ssh(f"cat /var/apps/{app}/var/settings")
+            share = share_path(app)
+            marker = shlex.quote(share + "/fygoos-test")
             if share:
-                ssh(f'd="{share}"; [ -n "$d" ] && echo keep > "$d/fygoos-test"')
+                ssh(f"echo keep > {marker}")
             if check(f"upgrade to {version}", install(page, app, new, version)):
                 answers(app)
                 check("settings kept", ssh(f"cat /var/apps/{app}/var/settings") == settings)
-                if share:
-                    check("data kept", ssh(f'cat "{share}/fygoos-test"') == "keep")
+                if share_name():
+                    check("data kept", ssh(f"cat {marker}") == "keep")
             uninstall(page, app, title)
+            if share_name():
+                time.sleep(10)  # the uninstall script may still be running
+                # A note like those of delete_data(), a check later.
+                kept = ssh(f'[ "$(cat {marker})" = keep ] && echo yes || echo no')
+                print("note data kept by the uninstall:", kept or "not read")
 
     print(f"##### new install of {version}")
     if check(f"install {version}", install(page, app, new, version, form=True)):
@@ -512,12 +621,41 @@ def test_app(page, manifest, ui, new, previous=None):
         print(ssh("grep level=error /var/log/trim_app_center/error.log | tail -n 5 | cut -c1-300"))
         print(ssh(f"tail -n 30 /var/apps/{app}/var/*.log /var/apps/{app}/var/*.out"))
         sys.exit(f"{len(fails)} check(s) failed: " + ", ".join(fails))
+    # Last, and only if all is well: this deletes the logs printed above.
+    if os.path.exists("package/wizard/uninstall"):
+        print("##### uninstall with the data deleted")
+        try:
+            delete_data(page, app, title)
+        except Exception as e:
+            print("note uninstall with data deleted: stopped,", repr(e)[:300])
+            try:
+                shot(page, "delete-error")
+            except Exception:  # the page itself is gone
+                pass
     print("All checks passed.")
 
 
 def share_name():
     shares = json.load(open("package/config/resource", encoding="utf-8")).get("data-share", {}).get("shares", [])
     return shares[0]["name"] if shares else ""
+
+
+def share_path(app):
+    """The real folder of the app's share, "" without one. FygoOS links to it
+    from the folder of the app while it is installed. Else look for its name,
+    but not in the folders of the apps themselves (qui has a share named qui)."""
+    name = share_name()
+    if not name:
+        return ""
+    found = ssh(f"""name={shlex.quote(name)}
+        for from in "/var/apps/{app}/shares/$name" "/var/apps/{app}/share/$name" find; do
+          d="$from"
+          [ "$from" != find ] || d="$(find /vol1 -maxdepth 3 -type d -name "$name" ! -path '/vol1/@app[!s]*' 2>/dev/null | head -n 1)"
+          d="$(readlink -f -- "$d")"
+          case "$d" in /vol*/?*) [ -d "$d" ] && echo "$from" && echo "$d" && break ;; esac
+        done""").split("\n")
+    print(f"note the share is {found[-1] or 'not found'}" + (f", from {found[0]}" if found[-1] else ""))
+    return found[-1]
 
 
 with sync_playwright() as p:
