@@ -26,6 +26,7 @@ from playwright.sync_api import TimeoutError, sync_playwright
 URL = "http://127.0.0.1:5666/"
 password = open("password").read().strip()
 fails = []
+csp = []
 count = 0
 
 
@@ -293,6 +294,71 @@ def window(page, title, prefix):
     status = page.request.get(URL.rstrip("/") + prefix + "/", headers={"Referer": URL}).status
     check("opens in a FygoOS window", ok and status < 400, f"HTTP {status}")
     return frame
+
+
+def listen_csp(page):
+    """Collect what the Content-Security-Policy of any page or frame blocks."""
+    page.on("console", lambda m: csp.append(m.text) if m.text.startswith("fygoos-csp ") else None)
+    # First a line that says the page is listened to, then one for each block.
+    # The page may replace console.debug: keep the browser's own.
+    page.add_init_script("""(() => {
+        const debug = console.debug.bind(console);
+        const log = (...block) => debug('fygoos-csp ' + JSON.stringify([location.pathname, ...block]));
+        log();
+        addEventListener('securitypolicyviolation', e => log(
+            e.effectiveDirective, e.blockedURI, e.sourceFile, e.lineNumber, e.disposition), true);
+    })()""")
+
+
+def csp_browser(prefix):
+    """What the browser blocked in the pages of the app, not in those of FygoOS.
+    None if no page of the app was listened to."""
+    url = lambda u: re.split("[?#]", u or "")[0][:200]
+    lines = [json.loads(line.split(" ", 1)[1]) for line in csp]
+    lines = [x for x in lines if x[0] == prefix or x[0].startswith(prefix + "/")]
+    if not lines:
+        return None
+    return [f'{directive} blocked "{url(blocked)}" on {path}' + (f" at {url(source)}:{number}" if source else "")
+            + (" (report only)" if mode == "report" else "")
+            for path, directive, blocked, source, number, mode in (x for x in lines if len(x) > 1)]
+
+
+def csp_gateway(app, since):
+    """The state of the gateway's log, and what it logged since this time. It
+    sees blocks in workers, the browser listener does not, but logs at most 10
+    reports a minute: it may miss some."""
+    if not re.search(r"-csp\s+(enforce|report)", open("package/cmd/main", encoding="utf-8").read()):
+        return "no CSP set by this package", []
+    # 2026/12/24 10:20:30 csp enforce: "<directive>" blocked "<url>" on "<page>" ...
+    *lines, state = ssh(f"""f=/var/apps/{app}/var/gateway.log; [ -e "$f" ] || {{ echo not present; exit; }}
+        awk -v since={shlex.quote(since)} '($1 " " $2) >= since && $3 ~ /^csp:?$/' "$f" && echo read""").split("\n")
+    if state == "not present":
+        return state, []
+    if state != "read" or not since:
+        return "not read", []
+    return f"{len(lines)} new line(s)", [re.sub(r'[?#][^"\s]*', "", line.split(" ", 2)[2])[:400] for line in lines]
+
+
+def csp_note(app, prefix, since):
+    """Print what was blocked in the app. The same block can be in both sources."""
+    try:
+        browser = csp_browser(prefix)
+    except Exception as e:
+        print("note CSP blocks in the browser:", repr(e)[:200])
+        browser = None
+    try:
+        state, gateway = csp_gateway(app, since)
+    except Exception as e:
+        print("note CSP blocks in gateway.log:", repr(e)[:200])
+        state, gateway = "not read", []
+    for source, found in (("the browser", browser or []), ("gateway.log", gateway)):
+        found = list(dict.fromkeys(found))
+        for block in found[:20]:
+            print(f"note CSP block in {source}: {block}")
+        if len(found) > 20:
+            print(f"note {len(found) - 20} more CSP blocks in {source}")
+    seen = "CSP blocks in the browser: not read" if browser is None else "CSP blocks seen in the browser" if browser else "no CSP block seen in the browser"
+    print(f"note {seen}; gateway.log: {state}")
 
 
 def arr_login(app, api):
@@ -602,6 +668,8 @@ def test_app(page, manifest, ui, new, previous=None):
                 print("note data kept by the uninstall:", kept or "not read")
 
     print(f"##### new install of {version}")
+    listen_csp(page)
+    since = ssh("date '+%Y/%m/%d %H:%M:%S'")
     if check(f"install {version}", install(page, app, new, version, form=True)):
         answers(app)
         window(page, entry["title"], entry["gatewayPrefix"])
@@ -611,6 +679,7 @@ def test_app(page, manifest, ui, new, previous=None):
         except Exception as e:
             shot(page, "images-error")
             print("README images:", str(e)[:600])
+        csp_note(app, entry["gatewayPrefix"], since)
         wanted = set(re.findall(r"docs/screenshots/([a-z-]*[a-z])(?:-\d[^\"/]*)?\.png", open("README.md", encoding="utf-8").read()))
         missing = sorted(w for w in wanted | {"background"} if not os.path.exists(f"shots/readme/{w}.png"))
         check("every image of the README", not missing, " ".join(missing) or f"{len(wanted)} images")
