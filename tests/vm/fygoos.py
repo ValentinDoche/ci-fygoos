@@ -9,6 +9,7 @@
   fygoos.py app <manifest> <ui config> <new.fpk> [previous.fpk]
                              install, upgrade, open, uninstall and check an app,
                              then uninstall it with its data deleted
+  fygoos.py docker           run by minimum and app, see docker_look()
 
 Reads the password of the VM from ./password. Every screen goes to shots/, the
 README images to shots/readme/.
@@ -19,6 +20,7 @@ import os
 import re
 import secrets
 import shlex
+import signal
 import subprocess
 import sys
 import time
@@ -431,6 +433,177 @@ def csp_note(app, prefix, since):
     print(f"note {seen}; gateway.log: {state}")
 
 
+def docker_state():
+    """Print the Docker units, socket and programs. Nothing here wakes Docker up."""
+    fold("Docker in the VM", read("""exec 2>&1; export LC_ALL=C; units='docker.service docker.socket containerd.service'
+        echo '== units'; timeout 20 systemctl list-units --all --plain --no-legend --no-pager | grep -iE 'docker|containerd'
+        echo '== unit files'; timeout 20 systemctl list-unit-files --no-legend --no-pager | grep -iE 'docker|containerd'
+        echo '== status'; timeout 20 systemctl status $units --no-pager --lines 5
+        echo '== socket'; ls -lL /var/run/docker.sock; readlink -f /var/run/docker.sock
+        echo '== programs'; which docker dockerd containerd""") or "nothing came back from the VM")
+
+
+def docker_units():
+    """Their state in one line. Does not talk to Docker."""
+    return " ".join(ssh("""for u in docker.socket docker.service containerd.service; do echo "$u: $(timeout 20 systemctl is-active $u),"; done
+        [ -S /var/run/docker.sock ] && echo "socket: $(readlink -f /var/run/docker.sock)" || echo 'no /var/run/docker.sock'""").split())
+
+
+def docker_ping():
+    """The answer of Docker, OK if all is well. With docker.socket, asking can start it."""
+    return ssh("curl -s -m 5 --unix-socket /var/run/docker.sock http://docker/_ping")[:100]
+
+
+def docker_first_ping(when):
+    """The state of the units, then a ping, then the state again: tells whether
+    the ping itself starts Docker."""
+    say(f"note Docker {when}: {docker_units()}")
+    answer = docker_ping()
+    say(f"note Docker {when}: ping {answer or 'without answer'}; after it: {docker_units()}")
+
+
+def docker_screen(page):
+    """What the page and its frames show: lines of text, buttons and fields
+    (their kind and label, never a value), and the frames that could not be read."""
+    text, controls, unread = [], [], []
+    for frame in page.frames:
+        try:
+            lines, found = frame.evaluate("""() => {
+                const shown = e => e.getClientRects().length > 0, s = x => String(x || '').trim();
+                const label = e => {
+                    const field = /^(INPUT|SELECT|TEXTAREA)$/.test(e.tagName) || e.getAttribute('role') === 'combobox';
+                    return s(e.getAttribute('aria-label')) || (field ? [...(e.labels || [])].map(l => l.tagName && s(l.innerText)).join(' ')
+                        || s(e.getAttribute('placeholder')) || s(e.getAttribute('name')) : s(e.innerText));
+                };
+                const body = document.body;
+                return [s(body && body.innerText).split('\\n').map(s).filter(l => l),
+                    [...document.querySelectorAll('button, input, select, textarea, [role=button], [role=radio], [role=checkbox], [role=combobox]')]
+                        .filter(shown).map(e => { const b = e.getBoundingClientRect(); return [
+                            e.tagName.toLowerCase(), s(e.getAttribute('type')), s(e.getAttribute('role')), JSON.stringify(label(e).slice(0, 80)),
+                            e.disabled ? 'disabled' : '', `at ${Math.round(b.x)},${Math.round(b.y)}`].filter(x => x).join(' '); })];
+            }""")
+        except Exception as e:
+            unread.append(f"{tidy(frame.url)[:200]}: {str(e).splitlines()[0] if str(e) else 'no reason'}"[:400])
+            continue
+        if frame != page.main_frame:
+            text.append(f"frame {frame.url}")
+        text += lines
+        controls += found
+    return text, controls, unread
+
+
+def docker_wait(limit, page=None, before=()):
+    """Wait this long at most for Docker to answer. With a page, print each
+    screen it shows. It clicks nothing there: nobody has seen this window yet,
+    and what it asks could be about the disks or a restart."""
+    start, last, last_units, last_unread, screens = time.time(), None, None, None, 0
+    while True:
+        # Before the ping: it could start Docker, and hide that the window did.
+        units = docker_units()
+        if units != last_units:
+            last_units = units
+            say(f"note Docker after {time.time() - start:.0f} s: {units}")
+        answer = docker_ping()
+        if page:
+            text, controls, unread = docker_screen(page)
+            new = [line for line in text if line not in before]
+            now = re.sub(r"\d+", "0", "\n".join(new + controls))  # not the figures that move
+            if unread != last_unread:
+                last_unread = unread
+                for frame in unread:
+                    say(f"note Docker window: a frame could not be read, {frame!r}")
+            if now != last and screens < 12:
+                last, screens = now, screens + 1
+                fold(f"Docker window, screen {screens}", "\n".join(["== new text", *new, "== buttons and fields", *controls]))
+                shot(page, "docker")
+        if answer == "OK" or time.time() - start > limit:
+            say(f"note Docker {'answers OK' if answer == 'OK' else 'does not answer'} after {time.time() - start:.0f} s")
+            return answer
+        time.sleep(5)
+
+
+def docker_window(page):
+    """See what FygoOS shows when Docker is opened, and whether it then answers.
+    Runs on its own, see docker_look()."""
+    page.set_default_timeout(10000)
+    page.set_default_navigation_timeout(30000)
+    try:
+        docker_state()
+        docker_first_ping("at the start")
+        answer = ""
+        if os.path.exists("docker-answered"):
+            answer = docker_wait(60)
+            if answer != "OK":
+                say("note Docker answered on the older FygoOS and does not any more: open its window again")
+        if answer != "OK":
+            desktop(page)
+            before = docker_screen(page)[0]
+            docker_first_ping("just before its window")
+            open_icon(page, "Docker")
+            answer = docker_wait(180, page, before)
+        docker_state()
+        if answer == "OK":
+            open("docker-answered", "w").close()
+            say(f"note Docker at the end: {docker_units()}")
+        else:
+            say("::warning::Docker does not answer in the VM. See the look at Docker and the screens named docker.")
+    except Exception as e:
+        say(f"note look at Docker: stopped, {e!r:.300}")
+        say("::warning::The look at Docker stopped before its end. See the note above.")
+        try:
+            shot(page, "docker-error")
+        except Exception:  # the page is gone
+            pass
+
+
+def stop_tree(child):
+    """Kill a program and all it started: its process group, and what is in
+    another one, as Chrome started by Playwright and ssh started by sshpass."""
+    tries = [child.kill]
+    if os.name == "posix":
+        tries.append(lambda: os.killpg(child.pid, signal.SIGKILL))
+        try:
+            children, pids = {}, [child.pid]
+            for line in subprocess.run(["ps", "-eo", "pid=,ppid="], capture_output=True, text=True, timeout=10).stdout.splitlines():
+                pid, parent = map(int, line.split())
+                children.setdefault(parent, []).append(pid)
+            for pid in pids:  # grows with the children of each
+                pids += children.get(pid, [])
+            tries += [lambda pid=pid: os.kill(pid, signal.SIGKILL) for pid in pids[1:]]
+        except Exception as e:
+            say(f"note processes of the look at Docker not listed: {e!r:.200}")
+    for kill in [*tries, lambda: child.wait(10)]:
+        try:
+            kill()
+        except ProcessLookupError:  # already gone
+            pass
+        except Exception as e:
+            say(f"note look at Docker not fully stopped: {e!r:.200}")
+
+
+def docker_look(app):
+    """Only for Game Server Manager, which needs Docker. A look, not a check: it
+    never stops the test. In a program and a browser of its own: a page that
+    hangs blocks Playwright for good, only stopping the program ends that. The
+    page of the test is not touched."""
+    if app != "gameservermanager":
+        return
+    say("##### look at Docker")
+    child = None
+    try:
+        child = subprocess.Popen([sys.executable, "-u", os.path.abspath(__file__), "docker"], start_new_session=os.name == "posix")
+        code = child.wait(420)
+        if code:
+            say(f"note look at Docker: ended with code {code}")
+            say("::warning::The look at Docker failed. See the lines above.")
+    except Exception as e:
+        say(f"note look at Docker: stopped, {e!r:.300}")
+        say("::warning::The look at Docker was stopped. See the note above.")
+    finally:
+        if child and child.poll() is None:
+            stop_tree(child)
+
+
 def arr_login(app, api):
     """Radarr, Sonarr and Prowlarr ask for a login first: set it with their API."""
     port = ssh(f"sed -n 's/^port=//p' /var/apps/{app}/var/settings")
@@ -746,6 +919,7 @@ def minimum(page, manifest, ui, new):
     here = ssh("dpkg-query -W -f '${Version}' trim")
     print(f"##### FygoOS {here}")
     check("this is the os_min_version of the manifest", here == os_min, os_min)
+    docker_look(app)
     if check_install(page, f"install {version}", app, new, version):
         if answers(app):
             app_logs(app)
@@ -767,6 +941,7 @@ def test_app(page, manifest, ui, new, previous=None):
         if (r.height > 10 && r.height < 90 && r.width < 800 && /updates available/.test(e.textContent)) { e.style.visibility = 'hidden'; e.querySelectorAll('*').forEach(x => x.style.visibility = 'hidden'); }
     } }""")
     page.screenshot(path="shots/readme/background.png")  # before any app: the desktop as it comes
+    docker_look(app)
 
     if previous:
         old = previous.rsplit("/", 1)[-1].removesuffix(".fpk")
@@ -867,7 +1042,7 @@ with sync_playwright() as p:
         elif sys.argv[1] in ("app", "minimum"):
             {"app": test_app, "minimum": minimum}[sys.argv[1]](page, *sys.argv[2:])
         else:
-            {"setup": setup, "volume": volume}[sys.argv[1]](page)
+            {"setup": setup, "volume": volume, "docker": docker_window}[sys.argv[1]](page)
     except Exception:
         shot(page, "error")
         print(page.evaluate("document.body.innerText")[-1500:])
