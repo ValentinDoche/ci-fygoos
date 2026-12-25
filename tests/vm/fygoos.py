@@ -256,13 +256,16 @@ def install(page, app, fpk, version, form=False):
 
 def answers(app, previous=False):
     """The app runs and its port answers (a 5xx means it is still starting).
+    curl follows the redirects, so a final 3xx is a loop or a redirect that
+    could not be followed: not an answer. -b '' keeps the cookies on the way, for
+    a page that sets one and redirects to itself.
     False if it does not run: its logs are then printed already."""
     status, code, end = "", "", time.time() + 180
     while time.time() < end:
         status = ssh(f"appcenter-cli status {app}")
         port = ssh(f"sed -n 's/^port=//p' /var/apps/{app}/var/settings 2>/dev/null")
-        code = ssh(f"curl -sL -m 5 -o /dev/null -w '%{{http_code}}' http://127.0.0.1:{port}/") if port else "no port"
-        if status == "running" and (code == "no port" or re.fullmatch("[234]..", code)):
+        code = ssh(f"curl -sL -b '' -m 5 -o /dev/null -w '%{{http_code}}' http://127.0.0.1:{port}/") if port else "no port"
+        if status == "running" and (code == "no port" or re.fullmatch("[24]..", code)):
             break
         time.sleep(5)
     if previous:
@@ -270,7 +273,7 @@ def answers(app, previous=False):
         print(f"note the previous version is {status}, its port answers {code}", flush=True)
         return
     check("running", status == "running", status)
-    check("port answers", code == "no port" or bool(re.fullmatch("[234]..", code)), code)
+    check("port answers", code == "no port" or bool(re.fullmatch("[24]..", code)), code)
     if status != "running":
         logs(app)
     return status == "running"
