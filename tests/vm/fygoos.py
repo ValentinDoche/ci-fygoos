@@ -17,6 +17,7 @@ import base64
 import json
 import os
 import re
+import secrets
 import shlex
 import subprocess
 import sys
@@ -252,7 +253,8 @@ def install(page, app, fpk, version, form=False):
 
 
 def answers(app, previous=False):
-    """The app runs and its port answers (a 5xx means it is still starting)."""
+    """The app runs and its port answers (a 5xx means it is still starting).
+    False if it does not run: its logs are then printed already."""
     status, code, end = "", "", time.time() + 180
     while time.time() < end:
         status = ssh(f"appcenter-cli status {app}")
@@ -269,13 +271,80 @@ def answers(app, previous=False):
     check("port answers", code == "no port" or bool(re.fullmatch("[234]..", code)), code)
     if status != "running":
         logs(app)
+    return status == "running"
 
 
-def logs(app):
-    """What a failed start left behind."""
-    print(ssh(f"ps -eo pid,etime,stat,wchan:20,args | grep -v ' \\[' | grep -E '{app}|cmd/' | grep -v grep | cut -c1-250; df -h / /vol1; free -m; "
-              f"tail -n 40 /var/apps/{app}/var/*.log /var/apps/{app}/var/*.out; "
-              "tail -n 15 /var/log/trim_app_center/error.log /var/log/trim_app_center/info.log | cut -c1-400"))
+def logs(app, out=True):
+    """What a failed start left behind. *.out: what the app itself printed."""
+    files = f"/var/apps/{app}/var/*.log" + (f" /var/apps/{app}/var/*.out" if out else "")
+    text = read(f"ps -eo pid,etime,stat,wchan:20,args | grep -v ' \\[' | grep -E '{app}|cmd/' | grep -v grep | cut -c1-250; df -h / /vol1; free -m; "
+                f"tail -v -n 40 {files}; "
+                "tail -n 15 /var/log/trim_app_center/error.log /var/log/trim_app_center/info.log | cut -c1-400")
+    fold(f"What the failure of {app} left", text or "nothing came back from the VM", width=None)
+
+
+def read(command):
+    """The output of a command that may not be clean UTF-8, as a log."""
+    return base64.b64decode(ssh(f"{{ {command}\n}} | base64 -w 0")).decode("utf-8", "replace")
+
+
+def say(text):
+    """Print, whatever the text and the encoding of the output. Never raises."""
+    try:
+        encoding = sys.stdout.encoding or "utf-8"
+        print(text.encode(encoding, "backslashreplace").decode(encoding), flush=True)
+    except Exception:
+        pass
+
+
+def tidy(line):
+    """Without what follows ? in a URL or a path, # in a URL, or either before a
+    name=, encoded or not: it may be a key. Others stay, as in "step #3 failed"."""
+    def cut(token):
+        token = token[0]
+        slash, url = token.find("/"), token.find("://")
+        found = [re.compile(end, re.I).search(token, start) for end, start in (
+            (r"\?|%3F", slash), ("#", url), (r"(\?|#|%3F|%23)(?=[\w.~\[\]%/&-]{1,80}(=|%3D))", 0)) if start >= 0]
+        ends = [m.end() for m in found if m and m.end() < len(token)]
+        return token[:min(ends)] + "..." if ends else token
+    return re.sub(r'[^"\s]+', cut, line)
+
+
+def fold(title, text, width=400):
+    """Print a text in a folded group of the Actions log, tidy and with its long
+    lines cut. Nothing in it can act as a workflow command: they are off until
+    the token, which the text cannot know."""
+    token = secrets.token_hex(16)
+    lines = ["| " + tidy(line)[:width] for line in text.splitlines()]
+    # One print: an error cannot leave the commands off.
+    say("\n".join([f"::group::{title}", f"::stop-commands::{token}", *lines, f"::{token}::", "::endgroup::"]))
+
+
+def app_logs(app):
+    """The end of the logs of an app that runs. Not *.out: an app may write its
+    first password there. Never stops the test."""
+    try:
+        text = read(f"""d=/var/apps/{app}/var; none=1
+            [ -d "$d" ] || {{ echo "no folder $d"; exit; }}
+            for f in "$d"/*.log; do
+                [ -f "$f" ] || continue
+                none=; echo "== $f"; tail -n 80 -- "$f" | cut -b 1-4000; echo
+            done
+            [ -z "$none" ] || echo "no *.log file in $d" """)
+        fold(f"Logs of {app}", text or "nothing came back from the VM: the logs were not read")
+    except Exception as e:
+        say(f"note logs of the app not read: {e!r:.200}")
+
+
+def check_install(page, name, app, fpk, version, form=False):
+    """Install as a check. If it fails, print the logs before anything is removed."""
+    ok = check(name, install(page, app, fpk, version, form))
+    if not ok:
+        try:
+            logs(app, out=False)
+        except Exception as e:
+            say(f"note logs of the failed install not read: {e!r:.200}")
+    return ok
 
 
 def window(page, title, prefix):
@@ -677,8 +746,9 @@ def minimum(page, manifest, ui, new):
     here = ssh("dpkg-query -W -f '${Version}' trim")
     print(f"##### FygoOS {here}")
     check("this is the os_min_version of the manifest", here == os_min, os_min)
-    if check(f"install {version}", install(page, app, new, version)):
-        answers(app)
+    if check_install(page, f"install {version}", app, new, version):
+        if answers(app):
+            app_logs(app)
         window(page, entry["title"], entry["gatewayPrefix"])
         uninstall(page, app, title)
     if fails:
@@ -702,15 +772,16 @@ def test_app(page, manifest, ui, new, previous=None):
         old = previous.rsplit("/", 1)[-1].removesuffix(".fpk")
         print(f"##### upgrade from {old} to {version}")
         old_version = old.removesuffix("-PREVIEW")
-        if check(f"install {old}", install(page, app, previous, old_version)):
+        if check_install(page, f"install {old}", app, previous, old_version):
             answers(app, previous=True)
             settings = ssh(f"cat /var/apps/{app}/var/settings")
             share = share_path(app)
             marker = shlex.quote(share + "/fygoos-test")
             if share:
                 ssh(f"echo keep > {marker}")
-            if check(f"upgrade to {version}", install(page, app, new, version)):
-                answers(app)
+            if check_install(page, f"upgrade to {version}", app, new, version):
+                if answers(app):
+                    app_logs(app)
                 check("settings kept", ssh(f"cat /var/apps/{app}/var/settings") == settings)
                 if share_name():
                     check("data kept", ssh(f"cat {marker}") == "keep")
@@ -724,8 +795,9 @@ def test_app(page, manifest, ui, new, previous=None):
     print(f"##### new install of {version}")
     listen_csp(page)
     since = ssh("date '+%Y/%m/%d %H:%M:%S'")
-    if check(f"install {version}", install(page, app, new, version, form=True)):
-        answers(app)
+    if check_install(page, f"install {version}", app, new, version, form=True):
+        if answers(app):
+            app_logs(app)
         window(page, entry["title"], entry["gatewayPrefix"])
         try:
             images(page, title)
@@ -741,8 +813,11 @@ def test_app(page, manifest, ui, new, previous=None):
             external_access(page, app, title)
     print(ssh("appcenter-cli list"))
     if fails:
-        print(ssh("grep level=error /var/log/trim_app_center/error.log | tail -n 5 | cut -c1-300"))
-        print(ssh(f"tail -n 30 /var/apps/{app}/var/*.log /var/apps/{app}/var/*.out"))
+        try:  # the list of the failed checks comes after, in any case
+            fold("Errors of the App Center", read("grep level=error /var/log/trim_app_center/error.log | tail -n 5 | cut -c1-300"), width=None)
+            fold(f"End of the logs of {app}", read(f"tail -n 30 /var/apps/{app}/var/*.log /var/apps/{app}/var/*.out"), width=None)
+        except Exception as e:
+            say(f"note logs after the failure not read: {e!r:.200}")
         sys.exit(f"{len(fails)} check(s) failed: " + ", ".join(fails))
     # Last, and only if all is well: this deletes the logs printed above.
     if os.path.exists("package/wizard/uninstall"):
