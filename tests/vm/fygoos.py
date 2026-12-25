@@ -438,7 +438,7 @@ def csp_note(app, prefix, since):
 
 def docker_state():
     """Print the Docker units, socket and programs. Nothing here wakes Docker up."""
-    fold("Docker in the VM", read("""exec 2>&1; export LC_ALL=C; units='docker.service docker.socket containerd.service'
+    fold("Docker in the VM", read("""exec 2>&1; export LC_ALL=C; units='docker.service docker.socket dockermgr.service containerd.service'
         echo '== units'; timeout 20 systemctl list-units --all --plain --no-legend --no-pager | grep -iE 'docker|containerd'
         echo '== unit files'; timeout 20 systemctl list-unit-files --no-legend --no-pager | grep -iE 'docker|containerd'
         echo '== status'; timeout 20 systemctl status $units --no-pager --lines 5
@@ -446,9 +446,13 @@ def docker_state():
         echo '== programs'; which docker dockerd containerd""") or "nothing came back from the VM")
 
 
+def docker_journal(what):
+    fold(f"Journal of Docker: {what}", read(f"timeout 20 journalctl {what} --no-pager 2>&1") or "nothing came back from the VM")
+
+
 def docker_units():
     """Their state in one line. Does not talk to Docker."""
-    return " ".join(ssh("""for u in docker.socket docker.service containerd.service; do echo "$u: $(timeout 20 systemctl is-active $u),"; done
+    return " ".join(ssh("""for u in docker.socket docker.service dockermgr.service containerd.service; do echo "$u: $(timeout 20 systemctl is-active $u),"; done
         [ -S /var/run/docker.sock ] && echo "socket: $(readlink -f /var/run/docker.sock)" || echo 'no /var/run/docker.sock'""").split())
 
 
@@ -467,22 +471,29 @@ def docker_first_ping(when):
 
 def docker_screen(page):
     """What the page and its frames show: lines of text, buttons and fields
-    (their kind and label, never a value), and the frames that could not be read."""
-    text, controls, unread = [], [], []
+    (their kind and label, never a value, but on or off for a switch), the
+    frames that could not be read, and what of all this is in the Docker window."""
+    text, controls, unread, window = [], [], [], []
     for frame in page.frames:
         try:
             lines, found = frame.evaluate("""() => {
                 const shown = e => e.getClientRects().length > 0, s = x => String(x || '').trim();
+                const toggle = e => /^(checkbox|radio)$/.test(e.type) || /^(switch|checkbox|radio)$/.test(e.getAttribute('role') || '');
                 const label = e => {
                     const field = /^(INPUT|SELECT|TEXTAREA)$/.test(e.tagName) || e.getAttribute('role') === 'combobox';
-                    return s(e.getAttribute('aria-label')) || (field ? [...(e.labels || [])].map(l => l.tagName && s(l.innerText)).join(' ')
-                        || s(e.getAttribute('placeholder')) || s(e.getAttribute('name')) : s(e.innerText));
+                    const own = field ? s(e.getAttribute('aria-label')) || [...(e.labels || [])].map(l => s(l.innerText)).join(' ')
+                        || s(e.getAttribute('placeholder')) || s(e.getAttribute('name')) : s(e.innerText) || s(e.getAttribute('aria-label'));
+                    // A switch without a label: the text around it.
+                    let up = e;
+                    for (let i = 0; i < 5 && up && toggle(e) && !own && !s(up.innerText); i++) up = up.parentElement;
+                    return own || (toggle(e) && up ? s(up.innerText).replace(/\\s+/g, ' ') : '');
                 };
                 const body = document.body;
                 return [s(body && body.innerText).split('\\n').map(s).filter(l => l),
-                    [...document.querySelectorAll('button, input, select, textarea, [role=button], [role=radio], [role=checkbox], [role=combobox]')]
+                    [...document.querySelectorAll('button, input, select, textarea, [role=button], [role=radio], [role=checkbox], [role=switch], [role=combobox]')]
                         .filter(shown).map(e => { const b = e.getBoundingClientRect(); return [
                             e.tagName.toLowerCase(), s(e.getAttribute('type')), s(e.getAttribute('role')), JSON.stringify(label(e).slice(0, 80)),
+                            toggle(e) ? (e.checked === true || e.getAttribute('aria-checked') === 'true' ? 'on' : 'off') : '',
                             e.disabled ? 'disabled' : '', `at ${Math.round(b.x)},${Math.round(b.y)}`].filter(x => x).join(' '); })];
             }""")
         except Exception as e:
@@ -492,37 +503,190 @@ def docker_screen(page):
             text.append(f"frame {frame.url}")
         text += lines
         controls += found
-    return text, controls, unread
+        if frame == docker_frame(page):
+            window += lines + found
+    return text, controls, unread, window
 
 
-def docker_wait(limit, page=None, before=()):
-    """Wait this long at most for Docker to answer. With a page, print each
-    screen it shows. It clicks nothing there: nobody has seen this window yet,
-    and what it asks could be about the disks or a restart."""
-    start, last, last_units, last_unread, screens = time.time(), None, None, None, 0
+# The only thing the look clicks: Confirm on the notice seen on FygoOS 1.2.1010
+# and 1.2.1202, word for word. Everything is checked in the same moment as the
+# click. Also gives what the frame asks: its dialog, or where the path is.
+DOCKER_ASKS = r"""mode => {
+    const s = x => String(x || '').trim(), flat = e => s(e.innerText).replace(/\s+/g, ' ');
+    const shown = e => { const b = e.getBoundingClientRect(); return b.width > 0 && b.height > 0 && getComputedStyle(e).visibility !== 'hidden'; };
+    const all = (root, q) => [...root.querySelectorAll(q)].filter(shown);
+    const on = e => !e.disabled && e.getAttribute('aria-disabled') !== 'true';
+    const name = e => s(e.innerText) || s(e.value) || s(e.getAttribute('aria-label')) || '(no text)';
+    const climb = (e, ok) => { while (e && e !== document.body && !ok(e)) e = e.parentElement; return e === document.body ? null : e; };
+
+    // Its structure, without the values that may be someone's data.
+    const draw = roots => {
+        const lines = [], keep = /^(class|role|type|id|tabindex|disabled|aria-(modal|checked|selected|disabled|expanded|haspopup|hidden))$/;
+        const add = (e, depth) => {
+            const tag = e.tagName.toLowerCase(), inside = !/^(script|style|textarea)$/.test(tag);
+            const own = inside ? [...e.childNodes].filter(n => n.nodeType === 3).map(n => s(n.data)).filter(x => x).join(' ') : '';
+            lines.push(' '.repeat(depth) + '<' + [tag, ...[...e.attributes].filter(a => a.name !== 'style').map(a =>
+                keep.test(a.name) ? `${a.name}="${a.value.slice(0, 100)}"` : a.name)].join(' ') + '>' + own.slice(0, 80));
+            if (inside && tag !== 'svg') for (const c of e.children) add(c, depth + 1);
+        };
+        roots.forEach(e => add(e, 0));
+        return lines.join('\n').slice(0, 3000);
+    };
+
+    let found = all(document, '[role=dialog], [role=alertdialog], [aria-modal=true], [class*=modal-content], [class*=sidesheet-inner]');
+    found = found.filter(e => !found.some(o => o !== e && o.contains(e)));
+    let panel = found.length === 1 ? found[0] : null;
+    if (!found.length) {  // a notice that is not marked as a dialog
+        const line = all(document, '*').find(e => !e.children.length && s(e.innerText).startsWith('Please set Docker path'));
+        panel = line ? climb(line, e => all(e, 'button, [role=button]').length > 0) : null;
+    }
+    const row = all(document, '*').find(e => !e.children.length && s(e.innerText) === 'Storage Location');
+    const near = row && climb(row, e => s(e.innerText) !== 'Storage Location');
+    const buttons = panel ? all(panel, 'button, [role=button], [role=switch], input[type=button], input[type=submit]').filter(on) : [];
+    const button = buttons[0];
+    const result = {
+        dialogs: found.length, text: panel ? flat(panel) : '', enabled: buttons.map(name), why: '', clicked: false, at: null,
+        html: draw(found.length ? found : panel ? [panel] : near ? [climb(near.parentElement, () => true) || near] : []),
+    };
+    if (found.length > 1) result.why = 'more than one dialog is shown';
+    else if (!panel) result.why = 'no dialog is shown';
+    else if (all(document, 'input[type=password]').length) result.why = 'a password is asked';
+    else if (!/^(Notice )?Please set Docker path to ensure Docker can run\. Confirm$/.test(result.text)) result.why = 'this is not the known notice about the Docker path';
+    else if (buttons.length !== 1 || name(button) !== 'Confirm') result.why = 'Confirm is not its only enabled button';
+    else if (button.closest('[role=switch]') || button.querySelector('[role=switch], input')) result.why = 'its button is a switch';
+    else if (mode === 'click') {
+        result.clicked = true;
+        button.click();
+    } else if (mode === 'point') {
+        const b = button.getBoundingClientRect(), x = b.x + b.width / 2, y = b.y + b.height / 2;
+        const top = document.elementFromPoint(x, y);
+        if (top && button.contains(top)) result.at = [x, y];
+        else result.why = 'its button is covered or out of view';
+    }
+    return result;
+}"""
+
+
+def docker_frame(page):
+    return next((f for f in page.frames if re.match(r"[^?#]*/apps/docker(/|$)", f.url)), None)
+
+
+def docker_asks(frame, mode="read"):
+    """See DOCKER_ASKS. None without this frame, or if it changes at that moment."""
+    try:
+        return frame and frame.evaluate(DOCKER_ASKS, mode)
+    except Exception as e:
+        say(f"note Docker window: not read, {e!r:.200}")
+        return None
+
+
+def docker_mouse(page):
+    """Click Confirm of the notice with the mouse. Returns why it did not."""
+    frame = docker_frame(page)
+    asks = docker_asks(frame, "point")
+    if not asks or not asks["at"]:
+        return asks["why"] if asks else "the page of the Docker window is not there"
+    if frame.parent_frame != page.main_frame:
+        return "its frame is not directly in the desktop"
+    # The same point in the desktop, where the window must be on top.
+    at = frame.frame_element().evaluate("""(e, [x, y]) => {
+        const b = e.getBoundingClientRect(), at = [b.x + e.clientLeft + x, b.y + e.clientTop + y];
+        return Math.abs(b.width - e.offsetWidth) < 1 && document.elementFromPoint(...at) === e ? at : null;
+    }""", asks["at"])
+    if not at:
+        return "the window is covered or out of view at its button"
+    page.mouse.click(*at)
+    return ""
+
+
+def docker_confirm(page, asks, outside, state):
+    """Click Confirm of the notice, once. If nothing changes in 10 s, try once
+    more with the mouse: the page may ignore a click made by a script. Returns
+    True after a click."""
+    seen = [asks and [asks[k] for k in ("dialogs", "text", "enabled")], outside and outside["text"]]
+    if state["step"] == "done":
+        return False
+    if state["step"] == "wait":
+        way = "mouse click" if state["mouse"] else "click"
+        if seen != state["seen"]:
+            say(f"note Docker window: the {way} on Confirm changed the screen")
+            state["step"] = "done"
+            return False
+        if time.time() - state["at"] < 10:
+            return False
+        say(f"note Docker window: the {way} on Confirm changed nothing")
+        state["step"] = "done"
+        if state["mouse"]:
+            return False
+        why = docker_mouse(page)
+        if why:
+            say(f"note Docker window: no mouse click, {why}")
+            return False
+        say("note Docker window: Confirm clicked with the mouse")
+        state.update(step="wait", mouse=True, at=time.time())
+        return True
+    why = "a dialog is shown outside the Docker window" if outside else asks["why"] if asks else "the page of the Docker window is not there"
+    if not why:
+        after = docker_asks(docker_frame(page), "click")
+        # Without an answer, the click may be what changed the page: it counts.
+        if not after or after["clicked"]:
+            say("note Docker window: Confirm clicked on the notice about the Docker path")
+            state.update(step="wait", at=time.time(), seen=seen)
+            return True
+        why = after["why"]
+    if why != state["why"]:
+        state["why"] = why
+        say(f"note Docker window: no click, {why}")
+    return False
+
+
+def docker_same(lines):
+    """The desktop without its figures that move, to tell if it changed. A line
+    of figures or of their unit comes and goes with them: left out."""
+    return "\n".join(re.sub(r"\d+([.,]\d+)*", "0", line) for line in lines
+                     if not re.fullmatch(r"[\d.,:%\s-]*([KMGTP]?i?B(/s)?|[AP]M|%)?", line, re.I))
+
+
+def docker_wait(limit, page=None, before=((), ())):
+    """Wait this long at most for Docker to answer, from the last click. With a
+    page, print each screen it shows, and confirm the notice about its path."""
+    begin = start = time.time()
+    last, last_units, last_unread, screens = None, None, None, 0
+    state = {"step": "", "mouse": False, "at": 0, "seen": None, "why": None}
+    clicked = False
     while True:
         # Before the ping: it could start Docker, and hide that the window did.
         units = docker_units()
         if units != last_units:
             last_units = units
-            say(f"note Docker after {time.time() - start:.0f} s: {units}")
+            say(f"note Docker after {time.time() - begin:.0f} s: {units}")
         answer = docker_ping()
+        over = answer == "OK" or time.time() - start > limit or time.time() - begin > limit + 60
         if page:
-            text, controls, unread = docker_screen(page)
-            new = [line for line in text if line not in before]
-            now = re.sub(r"\d+", "0", "\n".join(new + controls))  # not the figures that move
+            text, controls, unread, window = docker_screen(page)
+            new = [line for line in text if line not in before[0]]
+            controls = [c for c in controls if c not in before[1]]
             if unread != last_unread:
                 last_unread = unread
                 for frame in unread:
                     say(f"note Docker window: a frame could not be read, {frame!r}")
-            if now != last and screens < 12:
+            asks = docker_asks(docker_frame(page))
+            outside = docker_asks(page.main_frame) if page.locator("[role=dialog]:visible").count() else None
+            # Any change in the Docker window counts, of the desktop not its figures.
+            now = [window, docker_same([line for line in [*new, *controls] if line not in window])]
+            if clicked or (now != last and (screens < 12 or over)):
                 last, screens = now, screens + 1
-                fold(f"Docker window, screen {screens}", "\n".join(["== new text", *new, "== buttons and fields", *controls]))
+                fold(f"Docker window, screen {screens}", "\n".join([
+                    "== new text", *new, "== buttons, fields and switches", *controls,
+                    "== structure of the dialog, or of the storage location", *(a["html"] for a in (asks, outside) if a)]))
                 shot(page, "docker")
-        if answer == "OK" or time.time() - start > limit:
-            say(f"note Docker {'answers OK' if answer == 'OK' else 'does not answer'} after {time.time() - start:.0f} s")
+            clicked = not over and not unread and docker_confirm(page, asks, outside, state)
+            if clicked:
+                start = time.time()
+        if over:
+            say(f"note Docker {'answers OK' if answer == 'OK' else 'does not answer'} after {time.time() - begin:.0f} s")
             return answer
-        time.sleep(5)
+        time.sleep(3 if clicked else 5)
 
 
 def docker_window(page):
@@ -532,6 +696,7 @@ def docker_window(page):
     page.set_default_navigation_timeout(30000)
     try:
         docker_state()
+        docker_journal("-u docker -u dockermgr -n 40")
         docker_first_ping("at the start")
         answer = ""
         if os.path.exists("docker-answered"):
@@ -540,7 +705,7 @@ def docker_window(page):
                 say("note Docker answered on the older FygoOS and does not any more: open its window again")
         if answer != "OK":
             desktop(page)
-            before = docker_screen(page)[0]
+            before = docker_screen(page)[:2]
             docker_first_ping("just before its window")
             open_icon(page, "Docker")
             answer = docker_wait(180, page, before)
@@ -549,6 +714,7 @@ def docker_window(page):
             open("docker-answered", "w").close()
             say(f"note Docker at the end: {docker_units()}")
         else:
+            docker_journal("-u docker -n 20")
             say("::warning::Docker does not answer in the VM. See the look at Docker and the screens named docker.")
     except Exception as e:
         say(f"note look at Docker: stopped, {e!r:.300}")
